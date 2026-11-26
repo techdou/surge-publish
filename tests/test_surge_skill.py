@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
 """Unit tests for surge-publish skill.
 
-Covers the pure (non-network) helpers: ANSI stripping, URL extraction,
-project pre-flight checks, .surgeignore parsing, ignore-file merging.
-Network commands (publish/list/etc.) are not tested here because they
-require surge credentials; the fail-fast auth guard is tested instead.
+Covers preflight, CLI output parsing, and publish/verify status offline.
+All subprocess and network interactions with Surge are mocked.
 
 Run: python -m unittest discover -s tests -v
 """
+import io
+import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-import surge_common as sc  # noqa: E402
+# Do not load the user's skill-local dotenv during offline tests.
+with mock.patch.dict(sys.modules, {"dotenv": None}):
+    import surge_common as sc
+    import surge_cli as cli
 
 
 SAMPLE_SITE = Path(__file__).resolve().parent.parent / "assets" / "sample-site"
@@ -54,8 +60,22 @@ class TestSurgeAvailable(unittest.TestCase):
         self.assertIsInstance(sc.surge_available(), bool)
 
     def test_version_is_none_or_string(self):
-        v = sc.surge_version()
-        self.assertTrue(v is None or isinstance(v, str))
+        with mock.patch.object(sc, "surge_available", return_value=False):
+            self.assertIsNone(sc.surge_version())
+        result = sc.SurgeResult(["surge", "--version"], 0, "0.31.1\n", "")
+        with (mock.patch.object(sc, "surge_available", return_value=True),
+              mock.patch.object(sc, "_run_raw", return_value=result)):
+            self.assertEqual(sc.surge_version(), "0.31.1")
+
+    def test_raw_command_resolves_on_posix_when_altsep_is_none(self):
+        result = subprocess.CompletedProcess([], 0, "\x1b[34m部署\x1b[0m\n", "")
+        with (mock.patch.object(sc.os.path, "altsep", None),
+              mock.patch.object(sc.shutil, "which", return_value="/usr/bin/surge") as which,
+              mock.patch.object(sc.subprocess, "run", return_value=result) as run):
+            self.assertEqual(sc._run_raw(["surge", "--version"]).stdout, "部署\n")
+        which.assert_called_once_with("surge")
+        self.assertEqual(run.call_args.args[0], ["/usr/bin/surge", "--version"])
+        self.assertEqual(run.call_args.kwargs["encoding"], "utf-8")
 
 
 class TestCheckProject(unittest.TestCase):
@@ -110,6 +130,37 @@ class TestCheckProject(unittest.TestCase):
             chk = sc.check_project(Path(d))
             self.assertFalse(any(".env" in i for i in chk.issues))
 
+    def test_sensitive_nested_files_are_flagged_without_reading_contents(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "index.html").touch()
+            nested = root / "assets" / "private"
+            nested.mkdir(parents=True)
+            for name in (".env", ".env.production", "tls.key"):
+                (nested / name).touch()
+            issues = sc.check_project(root).issues
+            for name in (".env", ".env.production", "tls.key"):
+                self.assertTrue(any(f"assets/private/{name} " in issue for issue in issues))
+            (root / ".surgeignore").write_text("assets/private/\n", encoding="utf-8")
+            self.assertEqual(sc.check_project(root).issues, [])
+            (root / ".surgeignore").write_text("assets/private/\n!assets/private/tls.key\n", encoding="utf-8")
+            self.assertTrue(any("tls.key" in issue for issue in sc.check_project(root).issues))
+
+    def test_double_slash_surgeignore_does_not_exempt_private_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "index.html").touch()
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "private.key").touch()
+            for rule in ("//assets/private.key\n", "//assets/\n", "assets//private.key\n"):
+                with self.subTest(rule=rule.strip()):
+                    (root / ".surgeignore").write_text(rule, encoding="utf-8")
+                    issues = sc.check_project(root).issues
+                    self.assertTrue(any("assets/private.key" in issue for issue in issues), issues)
+            (root / ".surgeignore").write_text("/assets/private.key\n", encoding="utf-8")
+            self.assertEqual(sc.check_project(root).issues, [])
+
     def test_node_modules_warning_without_surgeignore(self):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "index.html").write_text("<html></html>")
@@ -148,16 +199,81 @@ class TestAuthFailFast(unittest.TestCase):
     rather than letting surge hang on an interactive prompt."""
 
     def test_run_surge_raises_without_auth(self):
-        # Temporarily strip auth env vars so whoami() returns unauthenticated.
-        saved = {k: os.environ.pop(k, None) for k in ("SURGE_TOKEN", "SURGE_LOGIN")}
-        try:
-            with self.assertRaises(sc.SurgeError) as ctx:
+        with (mock.patch.dict(os.environ, {}),
+              mock.patch.object(sc, "surge_available", return_value=True),
+              mock.patch.object(sc, "whoami", return_value=sc.AuthState(False)),
+              mock.patch.object(sc, "_run_raw") as run):
+            for key in ("SURGE_TOKEN", "SURGE_LOGIN"):
+                os.environ.pop(key, None)
+            with self.assertRaisesRegex(sc.SurgeError, "Not authenticated"):
                 sc.run_surge(["list"], require_auth=True)
-            self.assertIn("Not authenticated", str(ctx.exception))
-        finally:
-            for k, v in saved.items():
-                if v is not None:
-                    os.environ[k] = v
+            run.assert_not_called()
+
+
+class TestPublishStatus(unittest.TestCase):
+    def publish(self, output, *, rc=0, marker=None, body=None, sensitive=False):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "index.html").touch()
+            if sensitive:
+                (root / "nested").mkdir()
+                (root / "nested" / "tls.key").touch()
+            argv = ["publish", d, "--format", "json"]
+            if marker is not None:
+                argv += ["--verify-contains", marker]
+            args = cli.build_parser().parse_args(argv)
+            result = sc.SurgeResult(["surge"], rc, output, "")
+            with (mock.patch.object(sc, "run_surge", return_value=result) as run,
+                  mock.patch("urllib.request.urlopen") as fetch,
+                  redirect_stdout(io.StringIO()) as stdout):
+                response = fetch.return_value.__enter__.return_value
+                response.status = 200
+                response.read.return_value = body
+                code = cli.cmd_publish(args)
+            self.assertEqual(run.call_count, 0 if sensitive else 1)
+            return code, json.loads(stdout.getvalue()), fetch
+
+    def test_publish_blocks_before_invoking_cli_when_nested_key_is_present(self):
+        code, payload, fetch = self.publish("", sensitive=True)
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["cli_accepted"])
+        self.assertIn("nested/tls.key", payload["blocked_by"][0])
+        fetch.assert_not_called()
+
+    def test_unsuccessful_and_incidental_url_do_not_confirm(self):
+        code, payload, fetch = self.publish("Publish unsuccessful; see https://docs.surge.sh", marker="new")
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertFalse(payload["cli_accepted"])
+        self.assertIsNone(payload["content_verified"])
+        self.assertIsNone(payload["url"])
+        fetch.assert_not_called()
+
+    def test_explicit_acceptance_is_not_live_verification(self):
+        code, payload, fetch = self.publish("Success! - Published to example.surge.sh")
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["cli_accepted"])
+        self.assertIsNone(payload["content_verified"])
+        fetch.assert_not_called()
+
+    def test_nonzero_exit_cannot_report_acceptance_even_with_marker(self):
+        code, payload, fetch = self.publish("Success! - Published to example.surge.sh", rc=1, marker="new")
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["cli_accepted"])
+        fetch.assert_not_called()
+
+    def test_live_status_reports_marker_match_or_mismatch_separately(self):
+        for body, verified in ((b"old revision", False), (b"new revision", True)):
+            with self.subTest(verified=verified):
+                code, payload, fetch = self.publish("Success! - Published to example.surge.sh",
+                                                    marker="new revision", body=body)
+                self.assertEqual(code, 0 if verified else 2)
+                self.assertEqual(payload["ok"], verified)
+                self.assertTrue(payload["cli_accepted"])
+                self.assertEqual(payload["content_verified"], verified)
+                self.assertEqual(payload["verification"]["http_status"], 200)
+                req = fetch.call_args.args[0]
+                self.assertTrue(req.full_url.startswith("https://example.surge.sh?_v="))
 
 
 class TestSurgeResult(unittest.TestCase):

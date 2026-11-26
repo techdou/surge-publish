@@ -99,16 +99,15 @@ def cmd_whoami(args: argparse.Namespace) -> int:
 def cmd_publish(args: argparse.Namespace) -> int:
     """Publish a directory. Runs pre-flight check unless --no-check.
 
-    Success requires BOTH returncode 0 AND an explicit success marker in
-    surge's output ("Success!" / a published URL). surge can exit 0 while
-    silently failing (swallowed interactive prompt, network hiccup), so a
-    bare returncode is not proof of publication.
+    CLI acceptance requires exit 0 and an explicit publish success line.
+    Only a separate fetch with matching markers verifies live content.
     """
     path = Path(args.path).resolve()
     if not args.no_check:
         chk = sc.check_project(path)
         if chk.issues and not args.force:
-            _emit({"ok": False, "blocked_by": chk.issues, "check": chk.as_dict()},
+            _emit({"ok": False, "cli_accepted": False, "content_verified": None,
+                   "blocked_by": chk.issues, "check": chk.as_dict()},
                   fmt=args.format)
             return 1
     surge_args = [str(path)]
@@ -118,36 +117,47 @@ def cmd_publish(args: argparse.Namespace) -> int:
         surge_args.append("--preview")
     result = sc.run_surge(surge_args, cwd=path, check=False,
                           token=args.token, timeout=args.timeout)
-    url = sc.extract_published_url(result.stdout)
-    confirmed = bool(url) or ("success" in result.stdout.lower())
+    output = result.output()
+    host = sc.extract_published_url(output)
+    cli_accepted = result.ok and host is not None
+    verification = None
+    if cli_accepted and args.verify_contains:
+        verification = verify_live(f"https://{host}", args.verify_contains, timeout=30)
+    content_verified = verification["ok"] if verification is not None else None
     payload = {
-        "ok": result.ok and confirmed,
-        "confirmed": confirmed,
-        "url": url,
+        "ok": cli_accepted and content_verified is not False,
+        "cli_accepted": cli_accepted,
+        "content_verified": content_verified,
+        "url": host if cli_accepted else None,
         "domain": args.domain,
         "preview": bool(args.preview),
         "returncode": result.returncode,
-        "output": result.output(),
+        "output": output,
     }
-    if result.ok and not confirmed:
-        payload["hint"] = ("surge exited 0 but printed no success marker — "
-                           "treat this as NOT published; re-run and check output")
-    _emit(payload, fmt=args.format, text_fn=lambda p: (
-        f"{'[OK]' if p['ok'] else '[FAIL]'} {p.get('url') or p.get('domain') or 'publish'}\n"
-        + (p.get("hint") or "")
-        + (p.get("output") or "")
-    ))
-    if not payload["ok"]:
+    if verification is not None:
+        payload["verification"] = verification
+    if result.ok and not cli_accepted:
+        payload["hint"] = "surge exited 0 but printed no explicit publish success line — check output and retry"
+    _emit(payload, fmt=args.format, text_fn=_format_publish)
+    if not cli_accepted:
         return 1
-    if args.verify_contains:
-        target = url or args.domain
-        return cmd_verify(argparse.Namespace(
-            url=("https://" + target if target and not target.startswith("http") else target),
-            contains=args.verify_contains, timeout=30, format=args.format))
-    return 0
+    return 2 if content_verified is False else 0
 
 
-def cmd_verify(args: argparse.Namespace) -> int:
+def _format_publish(payload: Dict[str, Any]) -> str:
+    target = payload.get("url") or payload.get("domain") or "publish"
+    lines = [f"{'[OK] CLI accepted' if payload['cli_accepted'] else '[FAIL] CLI acceptance not confirmed'}: {target}"]
+    for key in ("hint", "output"):
+        if payload.get(key):
+            lines.append(payload[key])
+    if "verification" in payload:
+        lines.append(_format_verification(payload["verification"]))
+    elif payload["cli_accepted"]:
+        lines.append("Live content not verified; run verify with revision-specific markers.")
+    return "\n".join(lines)
+
+
+def verify_live(url: str, contains: List[str], timeout: int) -> Dict[str, Any]:
     """Content-level verification of a live URL.
 
     Fetches with a cache-busting query param + no-cache headers, then requires
@@ -158,36 +168,44 @@ def cmd_verify(args: argparse.Namespace) -> int:
     import time
     import urllib.request
 
-    bust = (f"{args.url}{'&' if '?' in args.url else '?'}"
+    bust = (f"{url}{'&' if '?' in url else '?'}"
             f"_v={int(time.time())}{random.randint(100, 999)}")
-    req = urllib.request.Request(bust, headers={
-        "Cache-Control": "no-cache, max-age=0",
-        "User-Agent": "surge-cli-verify/1.1",
-    })
     status, body, err = None, "", None
     try:
-        with urllib.request.urlopen(req, timeout=args.timeout) as r:
+        req = urllib.request.Request(bust, headers={
+            "Cache-Control": "no-cache, max-age=0",
+            "User-Agent": "surge-cli-verify/1.1",
+        })
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             status = r.status
             body = r.read().decode("utf-8", "replace")
     except Exception as e:  # noqa: BLE001 — report any fetch failure verbatim
         err = f"{type(e).__name__}: {e}"
-    missing = [m for m in (args.contains or []) if m not in body] if body else list(args.contains or [])
-    payload = {
+    missing = [m for m in contains if m not in body] if body else list(contains)
+    return {
         "ok": err is None and status == 200 and not missing,
         "fetched_url": bust,
         "http_status": status,
         "bytes": len(body),
-        "required_markers": args.contains,
+        "required_markers": contains,
         "missing_markers": missing,
         "error": err,
     }
-    _emit(payload, fmt=args.format, text_fn=lambda p: (
+
+
+def _format_verification(p: Dict[str, Any]) -> str:
+    return (
         f"{'[OK]' if p['ok'] else '[FAIL]'} {p['fetched_url']} "
         f"(http {p['http_status']}, {p['bytes']} bytes)\n"
         + (f"missing markers: {p['missing_markers']}\n" if p["missing_markers"] else "")
         + (f"{p['error']}\n" if p["error"] else "")
         + ("live content verified" if p["ok"] else "live content does NOT match — republish and re-verify")
-    ))
+    )
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    payload = verify_live(args.url, args.contains, args.timeout)
+    _emit(payload, fmt=args.format, text_fn=_format_verification)
     return 0 if payload["ok"] else 2
 
 
@@ -297,6 +315,12 @@ def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--timeout", type=int, default=300)
 
 
+def _nonempty_marker(value: str) -> str:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("a revision marker must not be empty")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="surge_cli.py",
@@ -327,7 +351,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-check", action="store_true", help="Skip pre-flight project check.")
     p.add_argument("--force", action="store_true",
                    help="Publish even if the pre-flight check reports issues.")
-    p.add_argument("--verify-contains", action="append", metavar="MARKER", default=[],
+    p.add_argument("--verify-contains", action="append", metavar="MARKER", default=[], type=_nonempty_marker,
                    help="After publish, fetch the live URL and require this marker "
                         "(repeatable). Content-level verification, not just status codes.")
     _add_common(p)
@@ -336,7 +360,7 @@ def build_parser() -> argparse.ArgumentParser:
     # verify
     p = sub.add_parser("verify", help="Content-level verification of a live URL.")
     p.add_argument("url", help="Live URL to fetch (cache-busted automatically).")
-    p.add_argument("--contains", action="append", metavar="MARKER", default=[],
+    p.add_argument("--contains", action="append", metavar="MARKER", required=True, type=_nonempty_marker,
                    help="Marker that must appear in the page body (repeatable; "
                         "all must match). Pick markers unique to the NEW revision.")
     _add_common(p)

@@ -1,10 +1,14 @@
 # Secrets / credentials
 .env
 .env.*
+*.env
+!.env.example
 *.key
 *.pem
 *credentials*
 *secret*
+*token*.json
+*cookies*.json
 
 # Published artifacts and run output
 output/
@@ -56,6 +60,7 @@ _htpasswd
 .cursor/
 .gemini/
 .zcode/
+.pi/
 .windsurf/
 .trae/
 .roo/
@@ -81,6 +86,13 @@ dev-notes/
 DEVLOG.md
 TODO.md
 STATUS.md
+NOTES.md
+devlog/
+*-private.md
+*.bak
+*.bak-*
+archive/
+state/
 
 
 # ── Node 前端产物 ──

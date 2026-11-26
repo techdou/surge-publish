@@ -12,12 +12,10 @@ for agent-driven automation.
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
 import subprocess
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -99,7 +97,8 @@ def _run_raw(cmd: Sequence[str], *, cwd: Optional[Path] = None,
 
     # Resolve the executable path (handles surge.CMD on Windows).
     resolved = list(cmd)
-    if cmd[0] and os.path.sep not in cmd[0] and os.path.altsep not in (cmd[0] or ""):
+    altsep = os.path.altsep
+    if cmd[0] and os.path.sep not in cmd[0] and (not altsep or altsep not in cmd[0]):
         which_path = shutil.which(cmd[0])
         if which_path:
             resolved[0] = which_path
@@ -110,7 +109,8 @@ def _run_raw(cmd: Sequence[str], *, cwd: Optional[Path] = None,
         # hang waiting for email/password input and the agent would stall.
         proc = subprocess.run(
             resolved, cwd=str(cwd) if cwd else None,
-            capture_output=True, text=True, timeout=timeout, env=full_env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, env=full_env,
             stdin=subprocess.DEVNULL,
         )
     except FileNotFoundError as exc:
@@ -175,12 +175,17 @@ def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text or "")
 
 
-_DOMAIN_RE = re.compile(r"https?://([a-z0-9.-]+)", re.IGNORECASE)
+_DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+_PUBLISHED_RE = re.compile(
+    rf"^[ \t]*Success![ \t]*-[ \t]*Published to[ \t]+(?:https?://)?"
+    rf"((?:{_DNS_LABEL}\.)+{_DNS_LABEL})/?[ \t]*\r?$",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def extract_published_url(text: str) -> Optional[str]:
-    """Pull the first http(s) URL out of surge's publish output."""
-    m = _DOMAIN_RE.search(text or "")
+    """Return the host from Surge's explicit publish success line, not incidental URLs."""
+    m = _PUBLISHED_RE.search(_strip_ansi(text))
     return m.group(1) if m else None
 
 
@@ -273,12 +278,17 @@ def check_project(path: Path) -> ProjectCheck:
             chk.issues.append("no index.html and no 200.html — nothing to serve")
 
     cname = path / "CNAME"
-    if cname.exists():
-        chk.cname = cname.read_text(encoding="utf-8").strip().splitlines()[0] if cname.read_text(encoding="utf-8").strip() else None
-        if chk.cname:
-            chk.notes.append(f"CNAME domain: {chk.cname}")
+    if cname.is_file() and not cname.is_symlink():
+        try:
+            cname_text = cname.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            chk.issues.append("CNAME could not be read as UTF-8")
         else:
-            chk.issues.append("CNAME file exists but is empty")
+            if cname_text:
+                chk.cname = cname_text.splitlines()[0]
+                chk.notes.append(f"CNAME domain: {chk.cname}")
+            else:
+                chk.issues.append("CNAME file exists but is empty")
 
     chk.has_200 = (path / "200.html").exists()
     chk.has_404 = (path / "404.html").exists()
@@ -292,35 +302,65 @@ def check_project(path: Path) -> ProjectCheck:
             "'node_modules/' to .surgeignore to avoid uploading dependencies"
         )
 
-    # Heuristic: warn about obviously sensitive files that would be published.
-    for sensitive in (".env", ".env.local", ".npmrc", ".git/credentials"):
-        sp = path / sensitive
-        if sp.exists() and not _ignored_by_surgeignore(path, sensitive):
-            chk.issues.append(
-                f"sensitive file would be published: {sensitive} "
-                f"(add to .surgeignore or delete)"
-            )
-
+    _scan_publish_tree(path, chk.issues)
     return chk
 
 
-def _ignored_by_surgeignore(project_root: Path, rel_path: str) -> bool:
-    """Very small .surgeignore matcher — supports plain name and dir/ entries."""
+def _literal_surgeignores(project_root: Path) -> tuple[set[str], set[str]]:
+    """Only grant exemptions for literal paths; do not assume globs are safe."""
     si = project_root / ".surgeignore"
-    if not si.exists():
-        return False
+    paths: set[str] = set()
+    dirs: set[str] = set()
+    if not si.is_file() or si.is_symlink():
+        return paths, dirs
     try:
-        lines = [l.strip() for l in si.read_text(encoding="utf-8").splitlines()]
-    except Exception:
-        return False
-    name = rel_path.split("/")[0]
+        lines = si.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return paths, dirs
     for line in lines:
         if not line or line.startswith("#"):
             continue
-        pattern = line.rstrip("/")
-        if pattern == name or pattern == rel_path:
-            return True
-    return False
+        if line.lstrip().startswith("!"):
+            # Negation may re-include an otherwise excluded sensitive path.
+            return set(), set()
+        if line != line.strip() or "//" in line or any(c in line for c in "*?[]\\"):
+            continue
+        is_dir = line.endswith("/")
+        normalized = line.removeprefix("/").removesuffix("/")
+        if not normalized:
+            continue
+        (dirs if is_dir else paths).add(normalized)
+    return paths, dirs
+
+
+def _scan_publish_tree(project_root: Path, issues: List[str]) -> None:
+    ignored_paths, ignored_dirs = _literal_surgeignores(project_root)
+
+    def scan_error(exc: OSError) -> None:
+        issues.append(f"could not scan publish directory: {exc}")
+
+    for current, dirs, files in os.walk(project_root, onerror=scan_error, followlinks=False):
+        base = Path(current)
+        dir_names = set(dirs)
+        dirs.clear()  # Re-add only directories that are safe to descend into.
+        for name in sorted(dir_names.union(files)):
+            entry = base / name
+            rel = entry.relative_to(project_root).as_posix()
+            is_dir = name in dir_names
+            if rel in ignored_paths or (is_dir and rel in ignored_dirs):
+                continue
+            # The uploader's link traversal should not determine what gets scanned.
+            if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
+                issues.append(f"linked path in publish tree: {rel} (exclude link or remove it)")
+                continue
+            if is_dir:
+                dirs.append(name)
+                continue
+            lower = name.lower()
+            if (lower in {".env", ".npmrc"} or lower.startswith(".env.")
+                    or lower.endswith(".key")
+                    or (base.name.lower() == ".git" and lower == "credentials")):
+                issues.append(f"sensitive file would be published: {rel} (add to .surgeignore or delete)")
 
 
 def merge_ignore_files(project_root: Path) -> str:

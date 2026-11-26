@@ -35,16 +35,16 @@ All commands accept `--format json` for structured output. Pass `--token` or set
 
 ## Core workflow
 
-1. **Pre-flight check**: `check <path>` verifies index.html (or 200.html SPA shell), reads CNAME, flags sensitive files (.env, .git) that would be published, and warns about missing `.surgeignore`. Use `--fix-ignore` to auto-write a merged `.surgeignore` from `.gitignore`.
+1. **Pre-flight check**: `check <path>` verifies index.html (or 200.html SPA shell), reads CNAME, and scans the directory being published recursively for `.env`, `.env.*`, `*.key`, `.npmrc`, and `.git/credentials`. Links are blocked rather than followed. The preflight only trusts literal project-relative `.surgeignore` paths and directories (e.g. `nested/.env` or `private/`); globs and negated rule sets do not suppress blockers. Prefer a clean build directory. Use `--fix-ignore` to create a merged `.surgeignore` from `.gitignore` when the former is missing, then rerun the check.
 2. **Publish**: `publish <path> --domain <domain>` runs the check first (unless `--no-check`) and refuses to publish if issues are found (override with `--force`).
-3. **Verify (mandatory, see next section)**: `publish` succeeds only when surge prints an explicit success marker; then prove the live content with `verify`.
+3. **Verify (mandatory, see next section)**: CLI acceptance is not proof of live publication. Use `--verify-contains` or run `verify` with a revision-specific marker before reporting that the site is live.
 4. **Roll back if needed**: `rollback <domain>` restores the previous revision.
 
 ## Post-publish verification (mandatory — applies to surge and every similar deploy CLI)
 
 These rules exist because of a real failure mode: a publish that exited 0, printed no success marker, and never actually uploaded — while the caller declared victory off a bare HTTP 200 and shipped a stale site. The rules are CLI-agnostic; apply them to Netlify/Vercel/gh-pages/CDN uploads just the same.
 
-**Rule 1 — "command finished" is not "published".** A deploy CLI can exit 0 while silently failing (interactive prompt swallowed, connection dropped mid-upload, expired token). Success requires an explicit confirmation marker in the output (surge prints `Success! - Published to <domain>`). No marker → treat as NOT published → re-run. `publish` in this skill enforces this: exit 0 without a marker is reported as `[FAIL]` with a hint.
+**Rule 1 — "CLI accepted" is not "live content verified".** `publish` requires both exit 0 and Surge's explicit `Success! - Published to <domain>` line; an incidental URL or text containing `success` does not count. `--format json` returns one document: `cli_accepted` reports CLI acceptance, and `content_verified` is `null` when not checked, `true` on a match, or `false` on verification failure. Exit status: 1 if blocked or not accepted, 2 on a CLI invocation error or failed live verification, 0 if the requested steps passed. Exit 0 without `--verify-contains` does not establish that the new revision is live.
 
 **Rule 2 — HTTP 200 proves nothing about WHICH revision is live.** After publishing, do content-level verification: fetch the live page and require a marker that exists only in the NEW revision (freshly added copy, a new image filename, a version string, a changed `<title>`). `verify <url> --contains "<marker>"` does this with cache-busting; repeat `--contains` for multiple markers, all must match. Exit code: 0 verified / 2 mismatch — scriptable in CI.
 

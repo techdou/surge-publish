@@ -67,7 +67,8 @@ python ~/.agents/skills/surge-publish/scripts/surge_cli.py rollback my-project.s
 | Command | What it does |
 |---|---|
 | `check <path>` | Pre-flight project validation (no surge call, no auth needed) |
-| `publish <path> [--domain x] [--preview]` | Deploy a directory |
+| `publish <path> [--domain x] [--preview] [--verify-contains text]` | Deploy a directory and optionally verify a live revision marker |
+| `verify <url> --contains text` | Check that live content contains a revision marker |
 | `list [domain]` | List projects or revisions |
 | `rollback / rollfore / cutover <domain>` | Move between revisions |
 | `teardown <domain> --yes` | Permanently remove a project |
@@ -103,7 +104,7 @@ surge-publish/
 ├── assets/
 │   └── sample-site/        # index.html, about.html, 404.html, .surgeignore
 └── tests/
-    └── test_surge_skill.py # 22 unit tests, no network calls
+    └── test_surge_skill.py # Offline unit tests
 ```
 
 ## Tests
@@ -118,7 +119,8 @@ python -m unittest discover -s tests -v
 
 - If `SURGE_TOKEN` / `SURGE_LOGIN` is missing and the user isn't logged in, every auth-requiring command fails in ~0.4s with a clear message — never blocks on surge's interactive prompt.
 - `teardown` requires explicit `--yes`.
-- `publish` runs the pre-flight check by default; `--force` overrides.
+- `publish` runs the pre-flight check by default; `--force` overrides. The check scans recursively for sensitive files and blocks symlinks; only literal `.surgeignore` paths or directories are accepted as exclusions for sensitive files.
+- Surge CLI acceptance alone does not prove the new revision is live. Verify it with a revision-specific marker.
 - stdin is redirected from `/dev/null` so surge can never hang.
 
 ## License
